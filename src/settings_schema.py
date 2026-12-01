@@ -507,7 +507,8 @@ _DIALS: list[Knob] = [
         "agent.drawdown_halt_pct", DIAL, "Emergency stop", group=_G_LIMITS, unit="pct",
         locked=True,
         help="If the Autotrader's total gain or loss falls this far below the money you have "
-             "put into it, it stops trading entirely until you step in. Deposits and "
+             "put into it, it stops trading until that loss is back inside the line. Pause "
+             "is the switch that stays off until you turn it back on. Deposits and "
              "withdrawals do not trigger it.",
         impact="Locked. Changing it requires a code change so the circuit breaker stays in "
                "version history.",

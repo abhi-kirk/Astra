@@ -930,7 +930,7 @@ function renderAutotrader(sb, control, trades, snapshot, navRows, spyRows, marke
           <span style="color:${statusColor};font-weight:700;letter-spacing:1px">${statusLabel}</span>
           ${halted && control.halt_reason ? `<span class="at-halt">— ${control.halt_reason}</span>` : ''}
         </div>
-        <button id="autotrader-toggle" class="paper-tab at-toggle" ${halted ? 'disabled title="Halted — reset in DB after review"' : ''}>
+        <button id="autotrader-toggle" class="paper-tab at-toggle"${halted ? ' title="Pause stays off until you resume, including after the drawdown recovers"' : ''}>
           ${paused ? '▶ RESUME' : '⏸ PAUSE'}
         </button>
       </div>
@@ -965,7 +965,7 @@ function renderAutotrader(sb, control, trades, snapshot, navRows, spyRows, marke
   renderTreemap(document.getElementById('at-treemap'), holdings);
 
   const toggle = document.getElementById('autotrader-toggle');
-  if (toggle && !halted) {
+  if (toggle) {
     toggle.addEventListener('click', async () => {
       toggle.disabled = true;
       const next = !paused;

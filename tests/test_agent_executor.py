@@ -3,7 +3,8 @@ Unit tests for src/agent_executor.py — the mirror → guardrails → review �
 
 The broker is a fake (no MCP/network); Supabase writers are monkeypatched. Verifies:
 review precedes place, marketable-limit params are correct, agent_trades is logged with
-the mirror link, and NOTHING is placed when disabled / paused / halted / blocked / idempotent.
+the mirror link, and NOTHING is placed when disabled / paused / in drawdown / blocked / idempotent.
+A latched halt is remeasured: still past the limit places nothing, a recovery clears it and trades.
 """
 
 import pytest
@@ -215,39 +216,80 @@ def test_trim_mirror_skipped_when_position_not_held(wired, monkeypatch):
     assert "sell:RKLB:not_held" in summary["skipped"]
 
 
+def _losing_book():
+    """$1000 cost basis, now worth $800 → unrealized −$200 = −20% of contributed capital."""
+    positions = {"positions": [{"symbol": "AMZN", "quantity": "10", "average_buy_price": "100"}]}
+    return FakeBroker(equity=800.0, equity_value=800.0, cash=0.0, positions=positions)
+
+
 # ---------------------------------------------------------------------------
-# Pause / halt / drawdown short-circuits — no broker activity
+# Pause / halt / drawdown. Pause skips the broker. A halt is remeasured every run.
 # ---------------------------------------------------------------------------
 
 def test_paused_skips_everything(wired, monkeypatch):
     monkeypatch.setattr(config.agent, "trading_enabled", True)
     state, _ = wired
     state["control"]["paused"] = True
+    state["control"]["halted"] = True  # pause wins, and stays paused through a halt
     fb = FakeBroker()
     summary = ex.run(broker=fb, run_date="2026-07-06T13:00:00", dry_run=False)
     assert summary["skipped"] == ["paused"]
     assert fb.portfolio_reads == 0 and fb.places == []
-
-
-def test_halted_skips_everything(wired, monkeypatch):
-    monkeypatch.setattr(config.agent, "trading_enabled", True)
-    state, _ = wired
-    state["control"]["halted"] = True
-    fb = FakeBroker()
-    summary = ex.run(broker=fb, run_date="2026-07-06T13:00:00", dry_run=False)
-    assert summary["skipped"] == ["halted"]
-    assert fb.places == []
+    assert state["control"]["halted"] is True
 
 
 def test_drawdown_breach_halts_before_orders(wired, monkeypatch):
     monkeypatch.setattr(config.agent, "trading_enabled", True)
     monkeypatch.setattr(config.agent, "drawdown_halt_pct", -15.0)
     state, _ = wired
-    # $1000 cost basis, now worth $800 → unrealized −$200 = −20% of deployed capital.
-    positions = {"positions": [{"symbol": "AMZN", "quantity": "10", "average_buy_price": "100"}]}
-    fb = FakeBroker(equity=800.0, equity_value=800.0, cash=0.0, positions=positions)
+    fb = _losing_book()
     summary = ex.run(broker=fb, run_date="2026-07-06T13:00:00", dry_run=False)
     assert summary["halted"] is True
+    assert summary["halt_new"] is True
+    assert fb.places == []
+    assert fb.portfolio_reads == 1
+    assert state["control"]["halted"] is True
+
+
+def test_ongoing_halt_remeasures_and_stays_dark(wired, monkeypatch):
+    """A latched halt still reads the account. Still past the limit: no orders, no second alert."""
+    monkeypatch.setattr(config.agent, "trading_enabled", True)
+    monkeypatch.setattr(config.agent, "drawdown_halt_pct", -15.0)
+    state, _ = wired
+    state["control"]["halted"] = True
+    fb = _losing_book()
+    summary = ex.run(broker=fb, run_date="2026-07-06T13:00:00", dry_run=False)
+    assert summary["halted"] is True
+    assert summary["halt_new"] is False
+    assert fb.places == []
+    assert fb.portfolio_reads == 1
+    assert state["control"]["halted"] is True
+
+
+def test_recovered_halt_clears_and_trades(wired, monkeypatch):
+    """Back inside the limit: clear the flag and mirror today's paper book. Missed sessions stay missed."""
+    monkeypatch.setattr(config.agent, "trading_enabled", True)
+    monkeypatch.setattr(config.agent, "drawdown_halt_pct", -15.0)
+    state, _ = wired
+    state["control"]["halted"] = True
+    state["control"]["halt_reason"] = "old breach"
+    fb = FakeBroker()  # flat cash, drawdown 0%
+    summary = ex.run(broker=fb, run_date="2026-07-06T13:00:00", dry_run=False)
+    assert summary["halted"] is False
+    assert summary["halt_cleared"] is True
+    assert state["control"]["halted"] is False
+    assert state["control"]["halt_reason"] is None
+    assert [p["symbol"] for p in fb.places] == ["RKLB"]
+
+
+def test_unmeasurable_drawdown_keeps_an_existing_halt(wired, monkeypatch):
+    monkeypatch.setattr(config.agent, "trading_enabled", True)
+    state, _ = wired
+    state["control"]["halted"] = True
+    fb = FakeBroker(equity=0.0, equity_value=0.0, cash=0.0, realized=0.0)
+    summary = ex.run(broker=fb, run_date="2026-07-06T13:00:00", dry_run=False)
+    assert summary["halted"] is True
+    assert summary["halt_new"] is False
     assert fb.places == []
     assert state["control"]["halted"] is True
 
@@ -368,10 +410,30 @@ def test_notify_agent_halt_carries_sleeve(monkeypatch):
     sent: list[str] = []
     monkeypatch.setattr(notify, "send", lambda text: sent.append(text) or True)
     assert notify.notify_agent({
-        "halted": True, "placed": [],
+        "halted": True, "halt_new": True, "placed": [],
         "account": {"equity": 800.0, "net_pnl_pct": -20.0, "drawdown_pct": -20.0, "cash_pct": 90.0},
     }) is True
     assert "HALTED" in sent[0] and "20" in sent[0]
+    assert "resumes" in sent[0]
+
+
+def test_notify_agent_stays_quiet_while_halt_continues(monkeypatch):
+    from src import notify
+    sent: list[str] = []
+    monkeypatch.setattr(notify, "send", lambda text: sent.append(text) or True)
+    assert notify.notify_agent({"halted": True, "halt_new": False, "placed": []}) is False
+    assert sent == []
+
+
+def test_notify_agent_reports_halt_clearing(monkeypatch):
+    from src import notify
+    sent: list[str] = []
+    monkeypatch.setattr(notify, "send", lambda text: sent.append(text) or True)
+    assert notify.notify_agent({
+        "halt_cleared": True, "placed": [],
+        "account": {"equity": 5250.0, "net_pnl_pct": -7.9, "drawdown_pct": -7.9, "cash_pct": 16.0},
+    }) is True
+    assert "resumed" in sent[0] and "equity" in sent[0]
 
 
 # ---------------------------------------------------------------------------
@@ -677,11 +739,15 @@ def test_settled_rotation_buys_the_next_session(wired, monkeypatch):
     state["features"] = [
         {"ticker": "NBIS", "action": "buy", "score_buy": 0.90, "features": {"current_price": 40.0}},
     ]
+    from datetime import datetime, timedelta, timezone
     state["rotation_intent"] = {
         "id": 7, "book": "autotrader", "status": "pending",
         "buy_ticker": "NBIS", "sell_ticker": "ASTS",
         "margin": 0.30, "incumbent_score": 0.40, "challenger_score": 0.90,
-        "expected_proceeds": 55, "created_at": "2026-10-29T13:00:00+00:00",
+        "expected_proceeds": 55,
+        # The fill is due the session after the sale. A fixed calendar date expires
+        # once the wall clock passes the intent's time-to-live.
+        "created_at": (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
     }
     fb = FakeBroker(equity=5000.0, equity_value=0.0, cash=1100.0)
     summary = ex.run(broker=fb, run_date="2026-10-30T13:00:00", dry_run=False)

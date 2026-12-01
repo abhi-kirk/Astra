@@ -157,9 +157,12 @@ def notify_agent(summary: dict) -> bool:
         md = f"⚠️ **ASTRA Autotrader could not run** — {summary['aborted']}. No trades this run."
         return send(markdownify(md))
     if summary.get("halted"):
+        # A multi-day breach alerts once, on the day it crosses the line.
+        if summary.get("halt_new") is False:
+            return False
         acct_line = _account_footer(acct, placed)
-        md = ("🛑 **ASTRA Autotrader HALTED** — drawdown limit breached. Autonomous trading "
-              "stopped; manual reset required.")
+        md = ("🛑 **ASTRA Autotrader HALTED** — drawdown limit breached, so no orders went out. "
+              "Trading resumes once P&L is back inside the limit.")
         if acct_line:
             md += f"\n{acct_line}"
         return send(markdownify(md))
@@ -168,11 +171,16 @@ def notify_agent(summary: dict) -> bool:
 
     # `failed` counts as noteworthy: an order the brain wanted was rejected by Robinhood. Without
     # it, a run where every placement failed had no placed/blocked entries and went out silently.
-    if not placed and not blocked and not failed:
+    # A halt clearing is noteworthy even when today's paper book has nothing to mirror.
+    cleared = bool(summary.get("halt_cleared"))
+    if not placed and not blocked and not failed and not cleared:
         return False  # nothing to report
 
     tag = " _(dry-run)_" if dry else ""
-    lines = [f"🤖 **ASTRA Autotrader**{tag}"]
+    lines = []
+    if cleared:
+        lines.append("▶️ **ASTRA Autotrader resumed** — P&L is back inside the drawdown limit.")
+    lines.append(f"🤖 **ASTRA Autotrader**{tag}")
     lines += [_fmt_placed(o) for o in placed]
     for b in blocked:
         reason = reasons.get(b)

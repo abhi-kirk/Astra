@@ -3,8 +3,10 @@ Autotrader orchestrator — mirror Advisor's paper decisions into real autonomou
 
 Runs as its own workflow, after Advisor's daily run has persisted the paper track. Flow:
 
-    load agent_control → if paused/halted, exit (no execution)
-    → snapshot agentic account (equity/cash) → compute drawdown → if breached, HALT + exit
+    load agent_control → if paused, exit (no execution)
+    → snapshot agentic account (equity/cash) → compute drawdown
+    → if the live drawdown is past the limit, halt and exit. The flag clears on a later
+      run once P&L is back inside the limit. Pause is the switch that stays off.
     → read today's paper track (buys opened / positions closed) = mirror source
     → for each mirror: check_agent_guardrails → review_equity_order → place_equity_order
        (marketable limit, fresh ref_id) → log_agent_trade (link mirrors_paper_trade_id)
@@ -71,7 +73,9 @@ def _finalize(summary: dict, num_mirrors: int = 0, sleeve: dict | None = None) -
             buy_count=sum(1 for o in placed if o.get("side") == "buy"),
             sell_count=sum(1 for o in placed if o.get("side") == "sell"),
         )
-        obs.record_service("robinhood_agentic", ok=not summary.get("halted") and not summary.get("aborted"))
+        # A drawdown halt is a trading decision after a successful account read. Only a
+        # failed read is a Robinhood outage.
+        obs.record_service("robinhood_agentic", ok=not summary.get("aborted"))
         obs.flush()
     except Exception:
         logger.error("Autotrader observability failed — non-fatal", exc_info=True)
@@ -461,12 +465,9 @@ def run(run_date: str | None = None, broker: AgenticBroker | None = None,
         logger.warning("Autotrader is PAUSED (agent_control.paused) — no execution this run.")
         summary["skipped"].append("paused")
         return summary
-    if control.get("halted"):
-        logger.warning("Autotrader is HALTED (%s) — manual reset required.", control.get("halt_reason"))
-        summary["skipped"].append("halted")
-        return summary
 
     broker = broker or AgenticBroker()
+    was_halted = bool(control.get("halted"))
 
     # -- account snapshot + drawdown halt --------------------------------
     try:
@@ -530,16 +531,35 @@ def run(run_date: str | None = None, broker: AgenticBroker | None = None,
         "invested_cost_basis": invested, "nav_index": nav_index,
     })
 
+    # The halt flag follows the live measurement. Pause is the only switch that stays
+    # off until the owner flips it. A breach still blocks every order below via guardrails.
     if drawdown is not None and drawdown <= config.agent.drawdown_halt_pct:
         reason = (
             f"P&L drawdown {drawdown:.1f}% ≤ halt {config.agent.drawdown_halt_pct:.0f}% "
             f"(net P&L ${net_pnl:,.2f} on ${capital_base:,.2f} contributed)"
         )
         memory.set_agent_halted(True, reason)
-        logger.error("Autotrader DRAWDOWN HALT — %s. Execution stopped.", reason)
         summary["halted"] = True
+        summary["halt_new"] = not was_halted
+        if was_halted:
+            logger.warning("Autotrader still halted — %s.", reason)
+        else:
+            logger.error("Autotrader DRAWDOWN HALT — %s. Execution stopped.", reason)
         _finalize(summary)
         return summary
+    if was_halted and drawdown is None:
+        logger.warning("Autotrader halt stands — drawdown could not be measured.")
+        summary["halted"] = True
+        summary["halt_new"] = False
+        _finalize(summary)
+        return summary
+    if was_halted:
+        memory.set_agent_halted(False, None)
+        summary["halt_cleared"] = True
+        logger.info(
+            "Autotrader halt cleared — drawdown %.1f%% is back above %.0f%%.",
+            drawdown, config.agent.drawdown_halt_pct,
+        )
 
     # -- mirror source + shared context ----------------------------------
     mirrors = _build_mirrors(run_date)
